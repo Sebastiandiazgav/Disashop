@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: disaagent-config
+  namespace: disaagent
+  labels:
+    app: disaagent
+data:
+  APP_ENV: "production"
+  APP_DEBUG: "false"
+  BACKEND_PORT: "8000"
+  FRONTEND_PORT: "3000"
+  LOG_LEVEL: "INFO"
+  AWS_BEDROCK_REGION: "us-east-1"
+  PINECONE_INDEX_NAME: "disashop-knowledge"
+  PINECONE_ENVIRONMENT: "us-east-1"
+  LANGCHAIN_TRACING_V2: "true"
+  LANGCHAIN_PROJECT: "disashop-copilot"
+  LANGCHAIN_ENDPOINT: "https://api.smith.langchain.com"
+  GUARDRAILS_ENABLED: "true"
+  MAX_TRANSACTION_AMOUNT: "500"
+  RATE_LIMIT_PER_MINUTE: "60"
