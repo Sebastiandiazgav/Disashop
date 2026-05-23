@@ -1,5 +1,6 @@
 'use client'
 
+import { useEffect, useState } from 'react'
 import { Zap, Package, Phone, Shield, Wifi, Battery, BarChart3 } from 'lucide-react'
 
 interface SmartPOSLayoutProps {
@@ -7,10 +8,22 @@ interface SmartPOSLayoutProps {
 }
 
 export default function SmartPOSLayout({ children }: SmartPOSLayoutProps) {
-  const currentTime = new Date().toLocaleTimeString('es-ES', {
-    hour: '2-digit',
-    minute: '2-digit',
-  })
+  const [currentTime, setCurrentTime] = useState('--:--')
+
+  useEffect(() => {
+    const updateTime = () => {
+      setCurrentTime(
+        new Date().toLocaleTimeString('es-ES', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      )
+    }
+
+    updateTime()
+    const timer = setInterval(updateTime, 30000)
+    return () => clearInterval(timer)
+  }, [])
 
   return (
     <div className="h-screen flex flex-col bg-disa-dark overflow-hidden">
@@ -57,7 +70,7 @@ export default function SmartPOSLayout({ children }: SmartPOSLayoutProps) {
             <Battery size={14} className="text-disa-accent" />
             <span className="text-xs">100%</span>
           </div>
-          <span className="text-white font-mono">{currentTime}</span>
+          <span className="text-white font-mono" suppressHydrationWarning>{currentTime}</span>
         </div>
       </header>
 

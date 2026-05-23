@@ -1,5 +1,5 @@
 # ============================================
-# DisaAgent Backend - Dockerfile for Render
+# DisaAgent Backend - Dockerfile for AWS App Runner
 # FastAPI + LangGraph + AWS Bedrock
 # ============================================
 

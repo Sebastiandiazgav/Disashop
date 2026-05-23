@@ -4,7 +4,7 @@ Main REST endpoints for the copilot system.
 """
 
 import structlog
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime
@@ -15,10 +15,23 @@ from guardrails.input_validator import get_input_validator, get_transaction_vali
 from guardrails.output_sanitizer import get_output_sanitizer
 from guardrails.bedrock_guardrails import apply_bedrock_guardrail
 from config import get_settings
+from database.db import save_guardrail_event, save_agent_call
+from api.transaction_persistence import save_tool_transaction_event
 
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+
+def _persist_transactions_from_workflow(workflow_steps: List[dict], session_id: str) -> None:
+    for step in workflow_steps:
+        if not isinstance(step, dict):
+            continue
+        if step.get("type") != "tool_result":
+            continue
+        data = step.get("data", {})
+        if isinstance(data, dict):
+            save_tool_transaction_event(data, session_id)
 
 
 # ============================================
@@ -40,6 +53,7 @@ class ChatResponse(BaseModel):
     workflow_steps: List[dict] = Field(default=[], description="Execution steps for visualization")
     timestamp: str = Field(default_factory=lambda: datetime.now().isoformat())
     confidence: float = Field(default=0.95, description="Agent confidence score")
+    trace_id: Optional[str] = Field(default=None, description="Trace correlation ID")
     guardrails_applied: List[str] = Field(default=[], description="Guardrails that were applied")
 
 
@@ -87,6 +101,13 @@ async def chat(request: ChatRequest):
                 error=error_msg,
                 session_id=request.session_id,
             )
+            save_guardrail_event(
+                event_type="input_validation",
+                stage="input",
+                action="blocked",
+                message_preview=request.message,
+                session_id=request.session_id,
+            )
             guardrails_applied.append("input_blocked")
             return ChatResponse(
                 response=f"⚠️ {error_msg}",
@@ -110,6 +131,13 @@ async def chat(request: ChatRequest):
             logger.warning(
                 "bedrock_guardrail_blocked",
                 message=sanitized_message[:50],
+                session_id=request.session_id,
+            )
+            save_guardrail_event(
+                event_type="bedrock_guardrail",
+                stage="input",
+                action="blocked",
+                message_preview=sanitized_message,
                 session_id=request.session_id,
             )
             guardrails_applied.append("bedrock_blocked")
@@ -157,6 +185,13 @@ async def chat(request: ChatRequest):
                 agent=result.get("agent_used"),
                 session_id=request.session_id,
             )
+            save_guardrail_event(
+                event_type="output_validation",
+                stage="output",
+                action="regenerated",
+                message_preview=result.get("response", ""),
+                session_id=request.session_id,
+            )
             guardrails_applied.append("output_regenerated")
             result["response"] = (
                 "Lo siento, hubo un problema generando la respuesta. "
@@ -174,6 +209,17 @@ async def chat(request: ChatRequest):
             "type": "guardrails",
             "data": {"applied": guardrails_applied, "stage": "pipeline"},
         })
+
+    save_agent_call(
+        session_id=request.session_id,
+        trace_id=result.get("trace_id", ""),
+        agent=result.get("agent_used", ""),
+        intent=result.get("intent", ""),
+        tools_used=result.get("tools_called", []),
+        confidence=result.get("confidence", 0),
+    )
+
+    _persist_transactions_from_workflow(result.get("workflow_steps", []), request.session_id)
 
     return ChatResponse(
         **result,
@@ -229,40 +275,6 @@ async def agents_status():
     }
 
 
-@router.get("/transactions/recent")
-async def recent_transactions():
-    """Get recent simulated transactions for the dashboard."""
-    # Simulated transaction history for demo
-    return {
-        "transactions": [
-            {
-                "id": "TXN-001",
-                "type": "recarga",
-                "amount": 15.00,
-                "description": "Recarga internacional Ecuador +593",
-                "status": "completed",
-                "timestamp": "2026-05-18T10:30:00",
-            },
-            {
-                "id": "TXN-002",
-                "type": "paqueteria",
-                "amount": 0.30,
-                "description": "Amazon Hub - Entrega paquete #AMZ-7821",
-                "status": "completed",
-                "timestamp": "2026-05-18T11:15:00",
-            },
-            {
-                "id": "TXN-003",
-                "type": "energia",
-                "amount": 25.00,
-                "description": "Comisión cambio tarifa - Cliente DNI ***4521",
-                "status": "pending",
-                "timestamp": "2026-05-18T12:00:00",
-            },
-        ]
-    }
-
-
 # ============================================
 # MCP Protocol Endpoints
 # ============================================
@@ -298,7 +310,11 @@ async def mcp_list_tools(server: str = None):
 
 
 @router.post("/mcp/tools/call")
-async def mcp_call_tool(request: dict):
+async def mcp_call_tool(
+    request: dict,
+    x_mcp_client_id: str | None = Header(default=None),
+    x_mcp_api_key: str | None = Header(default=None),
+):
     """
     MCP Protocol: tools/call
     Invoke a tool on the appropriate MCP server.
@@ -306,6 +322,14 @@ async def mcp_call_tool(request: dict):
     Body: {"tool_name": "...", "arguments": {...}}
     """
     from mcp_servers.client import get_mcp_client
+    from database.mcp_ops import (
+        check_mcp_rate_limit,
+        get_tool_policy,
+        is_tool_allowed_for_client,
+        save_mcp_tool_audit,
+        validate_mcp_client,
+    )
+    from time import perf_counter
 
     tool_name = request.get("tool_name")
     arguments = request.get("arguments", {})
@@ -313,11 +337,86 @@ async def mcp_call_tool(request: dict):
     if not tool_name:
         raise HTTPException(status_code=400, detail="tool_name is required")
 
+    client_id = request.get("client_id") or x_mcp_client_id or "internal-system"
+    trace_id = request.get("trace_id", "")
+
+    # External clients must be validated. Internal calls keep backward compatibility.
+    if client_id != "internal-system":
+        valid, reason, client_data = validate_mcp_client(client_id, x_mcp_api_key or "")
+        if not valid:
+            save_mcp_tool_audit(
+                client_id=client_id,
+                tool_name=tool_name,
+                status="denied",
+                latency_ms=0,
+                transport="api",
+                server="",
+                trace_id=trace_id,
+                error=reason,
+            )
+            raise HTTPException(status_code=401, detail={"error": "mcp_client_not_authorized", "reason": reason})
+
+        if not is_tool_allowed_for_client(client_data or {}, tool_name):
+            save_mcp_tool_audit(
+                client_id=client_id,
+                tool_name=tool_name,
+                status="denied",
+                latency_ms=0,
+                transport="api",
+                server="",
+                trace_id=trace_id,
+                error="tool_not_allowed",
+            )
+            raise HTTPException(status_code=403, detail={"error": "tool_not_allowed", "tool": tool_name})
+
+        rate_limit = int((client_data or {}).get("rate_limit_per_minute", get_settings().rate_limit_per_minute))
+        allowed, retry_after, current = check_mcp_rate_limit(client_id, rate_limit)
+        if not allowed:
+            save_mcp_tool_audit(
+                client_id=client_id,
+                tool_name=tool_name,
+                status="throttled",
+                latency_ms=0,
+                transport="api",
+                server="",
+                trace_id=trace_id,
+                error=f"rate_limit_exceeded:{current}/{rate_limit}",
+            )
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "rate_limit_exceeded",
+                    "client_id": client_id,
+                    "limit_per_minute": rate_limit,
+                    "retry_after_seconds": retry_after,
+                },
+            )
+
+    policy = get_tool_policy(tool_name) or {}
+    timeout_ms = int(policy.get("timeout_ms", 8000))
+
     client = get_mcp_client()
-    result = await client.call_tool(tool_name, arguments)
+    started = perf_counter()
+    result = await client.call_tool(
+        tool_name,
+        arguments,
+        client_id=client_id,
+        trace_id=trace_id,
+    )
+    latency_ms = int((perf_counter() - started) * 1000)
+
+    if latency_ms > timeout_ms:
+        logger.warning(
+            "mcp_tool_latency_above_policy",
+            tool_name=tool_name,
+            client_id=client_id,
+            latency_ms=latency_ms,
+            timeout_ms=timeout_ms,
+        )
 
     if result.get("is_error"):
-        raise HTTPException(status_code=500, detail=result["content"])
+        detail = result.get("content") or {"error": result.get("error", "MCP tool execution failed")}
+        raise HTTPException(status_code=500, detail=detail)
 
     return result
 

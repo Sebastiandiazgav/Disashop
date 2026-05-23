@@ -25,6 +25,9 @@ class AgentState(TypedDict):
     # Session tracking
     session_id: str
 
+    # Trace correlation for observability
+    trace_id: str
+
     # Workflow visualization events
     workflow_events: List[dict]
 

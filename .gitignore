@@ -1,6 +1,9 @@
 # Environment
 .env
+.env.example
+.env_example
 *.env.local
+.env.*.local
 
 # Python
 __pycache__/
@@ -9,6 +12,9 @@ __pycache__/
 *.so
 venv/
 .venv/
+.python-version
+.mypy_cache/
+.ruff_cache/
 *.egg-info/
 
 # Node
@@ -25,6 +31,7 @@ out/
 # IDE
 .vscode/
 .idea/
+.kiro/
 *.swp
 *.swo
 
@@ -38,6 +45,7 @@ htmlcov/
 .pytest_cache/
 test-results/
 playwright-report/
+.deepeval/
 
 # Logs
 *.log
@@ -46,3 +54,11 @@ logs/
 # Build
 dist/
 build/
+*.tsbuildinfo
+
+# Deployment artifacts (local/generated)
+backend-apprunner-source.json
+frontend-apprunner-source.json
+
+# Docs and non-runtime project notes
+docs/

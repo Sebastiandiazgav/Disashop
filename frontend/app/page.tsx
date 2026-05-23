@@ -8,6 +8,8 @@ import ServiceCards from '@/components/ServiceCards'
 import TransactionLog from '@/components/TransactionLog'
 import { streamChat, SSEEvent } from '@/lib/sse-client'
 
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+
 export interface WorkflowEvent {
   type: string
   data: Record<string, any>

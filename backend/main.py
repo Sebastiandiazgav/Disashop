@@ -64,7 +64,11 @@ app = FastAPI(
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "https://*.vercel.app"],
+    allow_origins=[
+        "http://localhost:3000",
+        "https://ptkbs3ux3z.us-east-1.awsapprunner.com",
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app|https://.*\.awsapprunner\.com",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

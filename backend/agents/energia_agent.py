@@ -3,12 +3,16 @@ DisaAgent - Energía Agent
 Specialized agent for energy services: tariff comparison, savings calculation, contracts.
 """
 
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from langchain_core.messages import SystemMessage, AIMessage
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 from langchain_aws import ChatBedrock
 from typing import Optional
 from config import get_settings
 from agents.state import AgentState
+from agents.token_utils import compact_messages, compact_tool_result_for_llm
+from mcp_servers.client import get_mcp_client
+from database.reference_data import get_reference_dataset
 
 # ============================================
 # TOOLS - Energy Vertical
@@ -27,20 +31,20 @@ def calcular_ahorro_energetico(consumo_kwh: float, tarifa_actual: str) -> dict:
     Returns:
         Análisis de ahorro con recomendación de tarifa óptima
     """
-    # Simulación de tarifas del mercado (datos realistas)
-    tarifas_mercado = {
+    tarifas_mercado_default = {
         "EnergíaVerde Indexada": {"precio_kwh": 0.12, "fijo_mensual": 4.50},
         "LuzDirecta Plana": {"precio_kwh": 0.18, "fijo_mensual": 3.00},
         "PowerSave Discriminación": {"precio_kwh_punta": 0.22, "precio_kwh_valle": 0.08, "fijo_mensual": 5.00},
         "EcoEnergía Estable": {"precio_kwh": 0.15, "fijo_mensual": 3.50},
     }
+    tarifas_mercado = get_reference_dataset("energia_tarifas_mercado", tarifas_mercado_default)
 
-    # Calcular coste actual
-    precios_actuales = {
+    precios_actuales_default = {
         "plana": 0.19,
         "indexada": 0.14,
         "discriminacion_horaria": 0.16,
     }
+    precios_actuales = get_reference_dataset("energia_precios_actuales", precios_actuales_default)
 
     precio_actual = precios_actuales.get(tarifa_actual.lower(), 0.19)
     coste_actual = consumo_kwh * precio_actual + 4.00  # fijo estimado
@@ -155,7 +159,7 @@ def consultar_tarifas_disponibles() -> dict:
     Returns:
         Lista de tarifas con sus características principales
     """
-    return {
+    tarifas_default = {
         "tarifas": [
             {
                 "nombre": "EnergíaVerde Indexada",
@@ -193,6 +197,7 @@ def consultar_tarifas_disponibles() -> dict:
         ],
         "nota": "Comisiones sujetas a activación exitosa del contrato",
     }
+    return get_reference_dataset("energia_tarifas_catalogo", tarifas_default)
 
 
 from agents.prompts import get_energia_prompt
@@ -217,7 +222,7 @@ def get_energia_llm():
         credentials_profile_name=None,
         model_kwargs={
             "temperature": 0.3,
-            "max_tokens": 1024,
+            "max_tokens": settings.agent_max_tokens,
         },
     )
 
@@ -228,6 +233,7 @@ async def energia_node(state: AgentState) -> AgentState:
     Uses full conversation history for context.
     """
     llm = get_energia_llm()
+    settings = get_settings()
     llm_with_tools = llm.bind_tools(ENERGIA_TOOLS)
 
     workflow_events = state.get("workflow_events", [])
@@ -238,17 +244,38 @@ async def energia_node(state: AgentState) -> AgentState:
         "data": {"agent": "energia", "status": "processing"},
     })
 
-    # Build messages with FULL conversation history
-    messages = [SystemMessage(content=get_energia_prompt() + "\n\nIMPORTANTE: NO uses etiquetas <think>. Responde directamente.\nOBLIGATORIO: Cuando el usuario mencione consumo en kWh, DEBES usar calcular_ahorro_energetico. Cuando pida un contrato, DEBES usar preparar_contrato_energia PERO SOLO después de tener TODOS los datos del cliente (nombre completo, DNI, teléfono). Si no tienes alguno de estos datos, PÍDELOS uno a uno antes de ejecutar la herramienta.\nFORMATO: NO uses markdown con ### ni tablas |---|. Usa texto plano con emojis, guiones (-) y negritas (**texto**) solamente.\nFLUJO DE CONTRATACIÓN OBLIGATORIO:\n1. Análisis de factura (calcular_ahorro_energetico)\n2. Cliente acepta → Pedir NOMBRE COMPLETO del titular\n3. Pedir DNI/NIE (8 dígitos + letra)\n4. Pedir TELÉFONO de contacto\n5. Confirmar datos al tendero\n6. Ejecutar preparar_contrato_energia con TODOS los datos\n7. Firma en Smart POS\nNUNCA saltes pasos. NUNCA inventes datos del cliente.")]
-    # Add conversation history (human and AI messages)
-    for msg in state["messages"]:
-        messages.append(msg)
+    system_rules = (
+        "IMPORTANTE: No uses etiquetas <think>. Responde directo. "
+        "Cuando haya consumo kWh debes ejecutar calcular_ahorro_energetico. "
+        "Para contrato, solicita y valida nombre, DNI y telefono antes de preparar_contrato_energia."
+    )
+    messages = [SystemMessage(content=get_energia_prompt() + "\n\n" + system_rules)]
+    messages.extend(
+        compact_messages(
+            state["messages"],
+            max_messages=settings.agent_context_max_messages,
+            max_chars_per_message=settings.agent_context_max_chars,
+        )
+    )
 
-    response = await llm_with_tools.ainvoke(messages)
+    response = await llm_with_tools.ainvoke(
+        messages,
+        config={
+            "tags": ["disaagent", "agent", "energia"],
+            "metadata": {
+                "trace_id": state.get("trace_id", ""),
+                "session_id": state.get("session_id", ""),
+                "node": "energia",
+                "intent": state.get("intent", ""),
+            },
+        },
+    )
 
     # Check if tools were called
     if response.tool_calls:
         tool_results = []
+        tool_map = {t.name: t for t in ENERGIA_TOOLS}
+        mcp_client = get_mcp_client()
         for tool_call in response.tool_calls:
             tool_name = tool_call["name"]
             tool_args = tool_call["args"]
@@ -259,28 +286,60 @@ async def energia_node(state: AgentState) -> AgentState:
                 "data": {"tool": tool_name, "args": tool_args},
             })
 
-            # Find and execute the tool
-            tool_map = {t.name: t for t in ENERGIA_TOOLS}
-            if tool_name in tool_map:
-                result = tool_map[tool_name].invoke(tool_args)
-                tool_results.append({"tool": tool_name, "result": result})
+            mcp_result = await mcp_client.call_tool(tool_name, tool_args)
+            if not mcp_result.get("is_error", False):
+                result = mcp_result.get("content", {})
+                tool_results.append({"tool": tool_name, "result": result, "tool_call_id": tool_call.get("id", "")})
                 tools_called.append(tool_name)
 
                 workflow_events.append({
                     "type": "tool_result",
-                    "data": {"tool": tool_name, "result": result},
+                    "data": {
+                        "tool": tool_name,
+                        "result": result,
+                        "transport": "mcp",
+                        "server": mcp_result.get("server", ""),
+                    },
+                })
+            elif tool_name in tool_map:
+                result = tool_map[tool_name].invoke(tool_args)
+                tool_results.append({"tool": tool_name, "result": result, "tool_call_id": tool_call.get("id", "")})
+                tools_called.append(tool_name)
+
+                workflow_events.append({
+                    "type": "tool_result",
+                    "data": {
+                        "tool": tool_name,
+                        "result": result,
+                        "transport": "fallback_direct",
+                        "mcp_error": mcp_result.get("content", mcp_result.get("error", "")),
+                    },
                 })
 
         # Second LLM call with tool results to generate natural response
         messages.append(response)
         for tr in tool_results:
-            from langchain_core.messages import ToolMessage
             messages.append(ToolMessage(
-                content=str(tr["result"]),
-                tool_call_id=response.tool_calls[0]["id"],
+                content=compact_tool_result_for_llm(
+                    tr["result"],
+                    max_chars=settings.agent_tool_result_max_chars,
+                ),
+                tool_call_id=tr.get("tool_call_id") or response.tool_calls[0]["id"],
             ))
 
-        final_response = await llm.ainvoke(messages)
+        final_response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["disaagent", "agent", "energia", "tool-response"],
+                "metadata": {
+                    "trace_id": state.get("trace_id", ""),
+                    "session_id": state.get("session_id", ""),
+                    "node": "energia",
+                    "intent": state.get("intent", ""),
+                    "tools_called": tools_called,
+                },
+            },
+        )
         response_text = final_response.content
     else:
         response_text = response.content

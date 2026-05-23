@@ -3,13 +3,16 @@ DisaAgent - Logística Agent
 Specialized agent for package management: Amazon Hub, GLS, deliveries, returns.
 """
 
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
+from langchain_core.messages import SystemMessage, AIMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_aws import ChatBedrock
 from typing import Optional, List
 from datetime import datetime
 from config import get_settings
 from agents.state import AgentState
+from agents.token_utils import compact_messages, compact_tool_result_for_llm
+from mcp_servers.client import get_mcp_client
+from database.reference_data import get_reference_dataset
 
 # ============================================
 # TOOLS - Logistics Vertical
@@ -40,7 +43,12 @@ def registrar_paquetes(
             for i in range(1, cantidad + 1)
         ]
 
-    comision_por_paquete = 0.30 if transportista.lower() == "amazon" else 0.25
+    comisiones_default = {
+        "amazon": 0.30,
+        "default": 0.25,
+    }
+    comisiones = get_reference_dataset("logistica_comision_por_transportista", comisiones_default)
+    comision_por_paquete = comisiones.get(transportista.lower(), comisiones.get("default", 0.25))
     comision_total = comision_por_paquete * cantidad
 
     return {
@@ -154,7 +162,7 @@ def listar_paquetes_pendientes() -> dict:
     Returns:
         Lista de paquetes con sus estados y plazos
     """
-    return {
+    pendientes_default = {
         "total_pendientes": 8,
         "por_transportista": {
             "Amazon Hub": 5,
@@ -174,6 +182,7 @@ def listar_paquetes_pendientes() -> dict:
         ],
         "comision_acumulada_pendiente": "2.40€",
     }
+    return get_reference_dataset("logistica_paquetes_pendientes", pendientes_default)
 
 
 from agents.prompts import get_logistica_prompt
@@ -200,7 +209,7 @@ def get_logistica_llm():
         credentials_profile_name=None,
         model_kwargs={
             "temperature": 0.2,
-            "max_tokens": 1024,
+            "max_tokens": settings.agent_max_tokens,
         },
     )
 
@@ -211,6 +220,7 @@ async def logistica_node(state: AgentState) -> AgentState:
     Uses full conversation history for context.
     """
     llm = get_logistica_llm()
+    settings = get_settings()
     llm_with_tools = llm.bind_tools(LOGISTICA_TOOLS)
 
     workflow_events = state.get("workflow_events", [])
@@ -221,16 +231,38 @@ async def logistica_node(state: AgentState) -> AgentState:
         "data": {"agent": "logistica", "status": "processing"},
     })
 
-    # Build messages with FULL conversation history
-    messages = [SystemMessage(content=get_logistica_prompt() + "\n\nIMPORTANTE: NO uses etiquetas <think>. Responde directamente.\nOBLIGATORIO: Cuando el usuario mencione paquetes llegando, DEBES usar registrar_paquetes. Cuando pida estado, DEBES usar listar_paquetes_pendientes. NUNCA simules resultados sin ejecutar la herramienta.\nFORMATO: NO uses markdown con ### ni tablas |---|. Usa texto plano con emojis, guiones (-) y negritas (**texto**) solamente.")]
-    for msg in state["messages"]:
-        messages.append(msg)
+    system_rules = (
+        "IMPORTANTE: No uses etiquetas <think>. Responde directo. "
+        "Si llegan paquetes usa registrar_paquetes. Si piden estado usa listar_paquetes_pendientes. "
+        "No simules resultados sin ejecutar herramientas."
+    )
+    messages = [SystemMessage(content=get_logistica_prompt() + "\n\n" + system_rules)]
+    messages.extend(
+        compact_messages(
+            state["messages"],
+            max_messages=settings.agent_context_max_messages,
+            max_chars_per_message=settings.agent_context_max_chars,
+        )
+    )
 
-    response = await llm_with_tools.ainvoke(messages)
+    response = await llm_with_tools.ainvoke(
+        messages,
+        config={
+            "tags": ["disaagent", "agent", "logistica"],
+            "metadata": {
+                "trace_id": state.get("trace_id", ""),
+                "session_id": state.get("session_id", ""),
+                "node": "logistica",
+                "intent": state.get("intent", ""),
+            },
+        },
+    )
 
     # Check if tools were called
     if response.tool_calls:
         tool_results = []
+        tool_map = {t.name: t for t in LOGISTICA_TOOLS}
+        mcp_client = get_mcp_client()
         for tool_call in response.tool_calls:
             tool_name = tool_call["name"]
             tool_args = tool_call["args"]
@@ -240,27 +272,61 @@ async def logistica_node(state: AgentState) -> AgentState:
                 "data": {"tool": tool_name, "args": tool_args},
             })
 
-            tool_map = {t.name: t for t in LOGISTICA_TOOLS}
-            if tool_name in tool_map:
-                result = tool_map[tool_name].invoke(tool_args)
-                tool_results.append({"tool": tool_name, "result": result})
+            mcp_result = await mcp_client.call_tool(tool_name, tool_args)
+            if not mcp_result.get("is_error", False):
+                result = mcp_result.get("content", {})
+                tool_results.append({"tool": tool_name, "result": result, "tool_call_id": tool_call.get("id", "")})
                 tools_called.append(tool_name)
 
                 workflow_events.append({
                     "type": "tool_result",
-                    "data": {"tool": tool_name, "result": result},
+                    "data": {
+                        "tool": tool_name,
+                        "result": result,
+                        "transport": "mcp",
+                        "server": mcp_result.get("server", ""),
+                    },
+                })
+            elif tool_name in tool_map:
+                result = tool_map[tool_name].invoke(tool_args)
+                tool_results.append({"tool": tool_name, "result": result, "tool_call_id": tool_call.get("id", "")})
+                tools_called.append(tool_name)
+
+                workflow_events.append({
+                    "type": "tool_result",
+                    "data": {
+                        "tool": tool_name,
+                        "result": result,
+                        "transport": "fallback_direct",
+                        "mcp_error": mcp_result.get("content", mcp_result.get("error", "")),
+                    },
                 })
 
         # Second LLM call with tool results
         messages.append(response)
         for i, tr in enumerate(tool_results):
-            tool_call_id = response.tool_calls[i]["id"] if i < len(response.tool_calls) else response.tool_calls[0]["id"]
+            tool_call_id = tr.get("tool_call_id") or (response.tool_calls[i]["id"] if i < len(response.tool_calls) else response.tool_calls[0]["id"])
             messages.append(ToolMessage(
-                content=str(tr["result"]),
+                content=compact_tool_result_for_llm(
+                    tr["result"],
+                    max_chars=settings.agent_tool_result_max_chars,
+                ),
                 tool_call_id=tool_call_id,
             ))
 
-        final_response = await llm.ainvoke(messages)
+        final_response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["disaagent", "agent", "logistica", "tool-response"],
+                "metadata": {
+                    "trace_id": state.get("trace_id", ""),
+                    "session_id": state.get("session_id", ""),
+                    "node": "logistica",
+                    "intent": state.get("intent", ""),
+                    "tools_called": tools_called,
+                },
+            },
+        )
         response_text = final_response.content
     else:
         response_text = response.content

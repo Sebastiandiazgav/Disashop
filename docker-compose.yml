@@ -16,6 +16,18 @@ services:
     environment:
       - PYTHONPATH=/app
       - PYTHONUNBUFFERED=1
+      - MCP_TRANSPORT_MODE=auto
+      - SUPERVISOR_MAX_TOKENS=128
+      - AGENT_MAX_TOKENS=700
+      - AGENT_CONTEXT_MAX_MESSAGES=8
+      - AGENT_CONTEXT_MAX_CHARS=500
+      - AGENT_TOOL_RESULT_MAX_CHARS=1200
+      - PERSISTENCE_BACKEND=memory
+      - DYNAMODB_TABLE_NAME=disashop-observability
+      - REFERENCE_DATA_TABLE_NAME=disashop-reference-data
+      - MCP_CLIENTS_TABLE_NAME=disashop-mcp-clients
+      - MCP_TOOL_POLICIES_TABLE_NAME=disashop-mcp-tool-policies
+      - MCP_TOOL_AUDIT_TABLE_NAME=disashop-tool-audit
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s

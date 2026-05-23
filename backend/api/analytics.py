@@ -6,6 +6,7 @@ Provides analytics data and AI-generated insights using Qwen 3.
 import json
 from fastapi import APIRouter
 from database.db import get_analytics_summary, get_transactions
+from database.mcp_ops import get_mcp_audit_summary, get_mcp_client_audit_summary
 from langchain_aws import ChatBedrock
 from langchain_core.messages import SystemMessage, HumanMessage
 from config import get_settings
@@ -23,6 +24,18 @@ async def analytics_summary(days: int = 7):
 async def analytics_transactions(limit: int = 50, days: int = 7):
     """Get transaction history for analytics."""
     return {"transactions": get_transactions(limit, days)}
+
+
+@router.get("/mcp/summary")
+async def analytics_mcp_summary(days: int = 7):
+    """Get aggregated MCP operational metrics for external integrations."""
+    return get_mcp_audit_summary(days)
+
+
+@router.get("/mcp/client/{client_id}")
+async def analytics_mcp_client_summary(client_id: str, days: int = 7):
+    """Get MCP operational metrics for a specific external client."""
+    return get_mcp_client_audit_summary(client_id, days)
 
 
 @router.get("/insights")

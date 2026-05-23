@@ -3,7 +3,6 @@ DisaAgent - Server-Sent Events (SSE) for Workflow Visualization
 Streams agent execution steps in real-time to the frontend.
 """
 
-import asyncio
 import json
 import time
 from typing import AsyncGenerator
@@ -14,8 +13,10 @@ from pydantic import BaseModel, Field
 from agents.graph import run_agent_graph_streaming
 from guardrails.input_validator import get_input_validator
 from guardrails.output_sanitizer import get_output_sanitizer
+from guardrails.bedrock_guardrails import apply_bedrock_guardrail
 from config import get_settings
-from database.db import save_transaction, save_agent_call, save_guardrail_event
+from database.db import save_agent_call, save_guardrail_event
+from api.transaction_persistence import save_tool_transaction_event
 
 router = APIRouter()
 
@@ -51,6 +52,13 @@ async def stream_chat(request: StreamChatRequest):
             is_valid, error_msg = input_validator.validate(request.message)
 
             if not is_valid:
+                save_guardrail_event(
+                    event_type="input_validation",
+                    stage="input",
+                    action="blocked",
+                    message_preview=request.message,
+                    session_id=request.session_id,
+                )
                 yield {
                     "event": "guardrails",
                     "data": json.dumps({
@@ -72,6 +80,36 @@ async def stream_chat(request: StreamChatRequest):
 
             # Sanitize
             sanitized_message = input_validator.sanitize(request.message)
+
+            bedrock_result = apply_bedrock_guardrail(sanitized_message, source="INPUT")
+            if bedrock_result.get("action") == "GUARDRAIL_INTERVENED":
+                save_guardrail_event(
+                    event_type="bedrock_guardrail",
+                    stage="input",
+                    action="blocked",
+                    message_preview=sanitized_message,
+                    session_id=request.session_id,
+                )
+                replacement = bedrock_result.get("replacement_text", "Mensaje no permitido.")
+                yield {
+                    "event": "guardrails",
+                    "data": json.dumps({
+                        "action": "blocked",
+                        "reason": "AWS Bedrock Guardrail",
+                        "stage": "input",
+                    }, ensure_ascii=False),
+                }
+                yield {
+                    "event": "complete",
+                    "data": json.dumps({
+                        "message": f"🛡️ {replacement}",
+                        "agent_used": "guardrails_bedrock",
+                        "tools_called": [],
+                        "confidence": 0.0,
+                    }, ensure_ascii=False),
+                }
+                return
+
             yield {
                 "event": "guardrails",
                 "data": json.dumps({
@@ -87,6 +125,7 @@ async def stream_chat(request: StreamChatRequest):
         try:
             final_message = ""
             start_time = time.time()
+            saved_tool_events = set()
             async for event in run_agent_graph_streaming(
                 message=sanitized_message,
                 session_id=request.session_id,
@@ -96,7 +135,10 @@ async def stream_chat(request: StreamChatRequest):
 
                 # Save tool_result transactions to database
                 if event_type == "tool_result":
-                    _save_tool_transaction(event_data, request.session_id)
+                    fingerprint = json.dumps(event_data, sort_keys=True, ensure_ascii=True, default=str)
+                    if fingerprint not in saved_tool_events:
+                        save_tool_transaction_event(event_data, request.session_id)
+                        saved_tool_events.add(fingerprint)
 
                 # Capture final message for output guardrails
                 if event_type == "complete":
@@ -106,8 +148,9 @@ async def stream_chat(request: StreamChatRequest):
                     # Save agent call to database
                     save_agent_call(
                         session_id=request.session_id,
+                        trace_id=event_data.get("trace_id", ""),
                         agent=event_data.get("agent_used", ""),
-                        intent="",
+                        intent=event_data.get("intent", ""),
                         tools_used=event_data.get("tools_called", []),
                         confidence=event_data.get("confidence", 0),
                         response_time_ms=elapsed_ms,
@@ -119,6 +162,13 @@ async def stream_chat(request: StreamChatRequest):
                         is_valid, reason = output_sanitizer.validate(final_message)
 
                         if not is_valid:
+                            save_guardrail_event(
+                                event_type="output_validation",
+                                stage="output",
+                                action="regenerated",
+                                message_preview=final_message,
+                                session_id=request.session_id,
+                            )
                             # Build response from tool results if available
                             tool_results = event_data.get("tool_results", [])
                             tools_called = event_data.get("tools_called", [])
@@ -218,55 +268,3 @@ async def stream_chat(request: StreamChatRequest):
             }
 
     return EventSourceResponse(event_generator())
-
-
-def _save_tool_transaction(event_data: dict, session_id: str):
-    """Save a tool execution as a transaction in the database."""
-    tool = event_data.get("tool", "")
-    result = event_data.get("result", {})
-
-    if not isinstance(result, dict):
-        return
-
-    commission = 0
-    tx_type = ""
-    description = ""
-
-    if tool == "procesar_recarga" and result.get("estado") == "recarga_exitosa":
-        commission = float(str(result.get("comision_generada", "0")).replace("€", ""))
-        tx_type = "recarga"
-        description = f"Recarga {result.get('detalles', {}).get('pais', '')}"
-
-    elif tool == "registrar_paquetes" and result.get("estado") == "registrados":
-        tx_type = "paqueteria_recepcion"
-        description = f"{result.get('transportista', '')} × {result.get('paquetes_registrados', '')}"
-
-    elif tool == "confirmar_entrega_paquete" and result.get("estado") == "entregado":
-        commission = float(str(result.get("comision_generada", "0.30")).replace("€", ""))
-        tx_type = "paqueteria_entrega"
-        description = f"Entrega {result.get('codigo_tracking', '')}"
-
-    elif tool == "activar_pin_digital" and result.get("estado") == "pin_activado":
-        commission = float(str(result.get("comision_generada", "0")).replace("€", ""))
-        tx_type = "pin_digital"
-        description = f"{result.get('plataforma', '')} {result.get('producto', '')}"
-
-    elif tool == "preparar_contrato_energia" and result.get("estado") == "borrador_preparado":
-        commission = result.get("contrato", {}).get("comision_punto_venta", 25)
-        tx_type = "energia_contrato"
-        description = f"Contrato {result.get('contrato', {}).get('tarifa_destino', '')}"
-
-    elif tool == "calcular_ahorro_energetico":
-        tx_type = "energia_analisis"
-        description = f"Análisis ahorro {result.get('ahorro_mensual', 0)}€/mes"
-
-    if tx_type:
-        save_transaction(
-            type=tx_type,
-            tool_name=tool,
-            description=description,
-            commission=commission,
-            agent=event_data.get("agent", ""),
-            session_id=session_id,
-            metadata=result,
-        )

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import '@testing-library/jest-dom/vitest'
 import { streamChat } from '@/lib/sse-client'
 
 describe('SSE Client', () => {
@@ -38,7 +38,7 @@ describe('SSE Client', () => {
       onError,
     })
 
-    expect(onError).toHaveBeenCalledWith('HTTP error: 500')
+    expect(onError).toHaveBeenCalledWith('Error del servidor: 500')
   })
 
   it('calls onError when no response body', async () => {
@@ -56,7 +56,7 @@ describe('SSE Client', () => {
       onError,
     })
 
-    expect(onError).toHaveBeenCalledWith('No response body')
+    expect(onError).toHaveBeenCalledWith('El servidor no devolvió datos')
   })
 
   it('sends correct request to API', async () => {

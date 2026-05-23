@@ -87,54 +87,136 @@ Disashop gestiona una red de **+32,000 puntos de venta** con un catálogo de **+
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Deploy
 
-### Prerrequisitos
-- Python 3.11+ (3.13 compatible)
-- Node.js 20+
-- Docker (opcional)
-- Credenciales AWS con acceso a Bedrock
-- API Key de Pinecone
+### AWS App Runner (Producción)
 
-### 1. Clonar y configurar
+El proyecto se despliega en AWS usando Docker + ECR + App Runner:
 
 ```bash
-git clone https://github.com/tu-usuario/disashop-copilot.git
-cd disashop-copilot
-cp .env.example .env
-# Editar .env con tus credenciales
+# 1. Login a ECR
+aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 730665637264.dkr.ecr.us-east-1.amazonaws.com
+
+# 2. Build y push backend
+docker build -t 730665637264.dkr.ecr.us-east-1.amazonaws.com/disaagent-backend:latest -f Dockerfile.backend .
+docker push 730665637264.dkr.ecr.us-east-1.amazonaws.com/disaagent-backend:latest
+
+# 3. Build y push frontend
+docker build -t 730665637264.dkr.ecr.us-east-1.amazonaws.com/disaagent-frontend:latest -f Dockerfile.frontend .
+docker push 730665637264.dkr.ecr.us-east-1.amazonaws.com/disaagent-frontend:latest
+
+# 4. App Runner despliega automáticamente desde ECR
 ```
 
-### 2. Backend
+#### Secrets Manager en App Runner (backend)
+
+El backend ya soporta bootstrap desde AWS Secrets Manager con estas variables:
+
+- `AWS_SECRETS_MANAGER_ENABLED=true`
+- `AWS_SECRETS_MANAGER_NAME=disashop/prod/backend`
+
+En el secreto `disashop/prod/backend` guarda un JSON con las llaves sensibles (mismo nombre que variables de entorno), por ejemplo:
+
+```json
+{
+      "AWS_ACCESS_KEY_ID": "...",
+      "AWS_SECRET_ACCESS_KEY": "...",
+      "PINECONE_API_KEY": "...",
+      "LANGCHAIN_API_KEY": "..."
+}
+```
+
+Recomendación de seguridad en App Runner:
+
+- Configura un **Instance Role ARN** para el servicio backend.
+- Asigna política con permiso mínimo `secretsmanager:GetSecretValue` sobre el ARN del secreto.
+- Mantén en App Runner solo variables no sensibles (`AWS_DEFAULT_REGION`, `AWS_BEDROCK_REGION`, `LANGCHAIN_PROJECT`, etc.).
+
+Persistencia de observabilidad:
+
+- `PERSISTENCE_BACKEND=dynamodb`
+- `DYNAMODB_TABLE_NAME=disashop-observability`
+- `DYNAMODB_REGION=us-east-1`
+
+Catálogos de negocio (sin hardcode):
+
+- `REFERENCE_DATA_TABLE_NAME=disashop-reference-data`
+- `REFERENCE_DATA_REGION=us-east-1`
+
+Seed inicial de catálogos en DynamoDB:
 
 ```bash
 cd backend
-python -m venv venv
-venv\Scripts\activate  # Windows
-pip install -r requirements.txt
-python run_ingest.py   # Indexar documentos en Pinecone (solo primera vez)
-uvicorn main:app --host 0.0.0.0 --port 8000
+python -m database.seed_reference_data
 ```
 
-### 3. Frontend
+Tablas operativas MCP para integraciones externas:
 
 ```bash
-cd frontend
-npm install --legacy-peer-deps
-npm run dev
+cd backend
+python -m database.create_mcp_operational_tables
+python -m database.seed_mcp_operational_data
 ```
 
-### 4. Docker (alternativa)
+Variables de entorno asociadas:
+
+- `MCP_CLIENTS_TABLE_NAME` (default: `disashop-mcp-clients`)
+- `MCP_TOOL_POLICIES_TABLE_NAME` (default: `disashop-mcp-tool-policies`)
+- `MCP_TOOL_AUDIT_TABLE_NAME` (default: `disashop-tool-audit`)
+- `MCP_TRANSPORT_MODE` (`auto`, `stdio`, `inprocess`)
+
+Consumo externo MCP (`/api/mcp/tools/call`):
+
+- Header `X-MCP-Client-Id`
+- Header `X-MCP-Api-Key`
+- Body: `{"tool_name":"...","arguments":{...},"trace_id":"..."}`
+
+`tool_name` se valida contra políticas y alcance de cliente; cada invocación genera auditoría en la tabla de audit.
+Además, se aplica rate-limit por cliente (`rate_limit_per_minute`) y cuando se excede se responde `429 rate_limit_exceeded`.
+
+Métricas agregadas MCP para operación interna:
+
+- `GET /api/analytics/mcp/summary?days=7`
+- `GET /api/analytics/mcp/client/{client_id}?days=7`
+
+Incluye volumen total, estados (`ok/error/denied/throttled`), latencia p50/p95, top tools, consumo por cliente y tendencia diaria.
+
+Verificación post-deploy (smoke operativo MCP):
+
+```bash
+cd backend
+python scripts/verify_mcp_operational.py
+```
+
+Variables útiles:
+
+- `VERIFY_API_BASE_URL` (ejemplo App Runner backend)
+- `VERIFY_MCP_CLIENT_ID`
+- `VERIFY_MCP_API_KEY`
+- `VERIFY_RATE_LIMIT_BURST`
+- `VERIFY_AWS_CHECK=true` para validar tablas Dynamo (`disashop-mcp-clients`, `disashop-mcp-tool-policies`, `disashop-tool-audit`)
+
+Si el backend no puede acceder a DynamoDB por permisos o credenciales, usa fallback en memoria sin bloquear la API.
+
+### Docker Compose (Local)
 
 ```bash
 docker compose up --build
 ```
 
-### 5. Acceder
-- Frontend: http://localhost:3000
-- Backend API: http://localhost:8000
-- Health check: http://localhost:8000/health
-- API Docs: http://localhost:8000/docs
+En local, el compose usa `PERSISTENCE_BACKEND=memory` para evitar depender de AWS durante desarrollo y pruebas.
+
+### Desarrollo Local
+
+```bash
+# Backend
+cd backend && python -m venv venv && venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn main:app --host 0.0.0.0 --port 8000
+
+# Frontend
+cd frontend && npm install --legacy-peer-deps && npm run dev
+```
 
 ---
 
@@ -251,10 +333,10 @@ Dashboard: https://smith.langchain.com → Proyecto `disashop-copilot`
 ## 🐳 Docker
 
 ```bash
-# Build
+# Build local
 docker compose build
 
-# Run
+# Run local
 docker compose up -d
 
 # Status
@@ -265,8 +347,12 @@ docker compose down
 ```
 
 Imágenes:
-- `disashop-copilot-backend` — 312MB (Python 3.11 slim)
-- `disashop-copilot-frontend` — 337MB (Node 20 alpine)
+- `disaagent-backend` — Python 3.11 slim (~312MB)
+- `disaagent-frontend` — Node 20 alpine (~337MB)
+
+### ECR (Producción)
+- `730665637264.dkr.ecr.us-east-1.amazonaws.com/disaagent-backend`
+- `730665637264.dkr.ecr.us-east-1.amazonaws.com/disaagent-frontend`
 
 ---
 
@@ -333,6 +419,8 @@ disashop-copilot/
 
 **Sebastián Díaz G.**  
 AI Software Engineer | Full-Stack Developer
+
+GitHub: [github.com/Sebastiandiazgav/Disashop](https://github.com/Sebastiandiazgav/Disashop)
 
 ---
 

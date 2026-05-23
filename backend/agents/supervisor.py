@@ -21,7 +21,7 @@ def get_bedrock_llm():
         credentials_profile_name=None,
         model_kwargs={
             "temperature": 0.1,
-            "max_tokens": 256,
+            "max_tokens": settings.supervisor_max_tokens,
         },
     )
 
@@ -32,6 +32,7 @@ async def supervisor_node(state: AgentState) -> AgentState:
     Uses conversation history for contextual routing.
     """
     llm = get_bedrock_llm()
+    settings = get_settings()
 
     # Get the last user message
     last_message = state["messages"][-1]
@@ -39,11 +40,12 @@ async def supervisor_node(state: AgentState) -> AgentState:
     # Build context from recent history for better routing
     history_context = ""
     if len(state["messages"]) > 1:
-        recent = state["messages"][-5:]  # Last 5 messages for context
+        window = max(1, settings.supervisor_history_max_messages + 1)
+        recent = state["messages"][-window:]
         history_lines = []
         for msg in recent[:-1]:  # Exclude current message
             role = "Usuario" if msg.type == "human" else "Agente"
-            history_lines.append(f"{role}: {msg.content[:100]}")
+            history_lines.append(f"{role}: {str(msg.content)[: settings.supervisor_history_max_chars]}")
         if history_lines:
             history_context = "Historial reciente:\n" + "\n".join(history_lines) + "\n\n"
 
@@ -68,7 +70,17 @@ async def supervisor_node(state: AgentState) -> AgentState:
     ]
 
     # Get routing decision
-    response = await llm.ainvoke(messages)
+    response = await llm.ainvoke(
+        messages,
+        config={
+            "tags": ["disaagent", "supervisor", "routing"],
+            "metadata": {
+                "trace_id": state.get("trace_id", ""),
+                "session_id": state.get("session_id", ""),
+                "node": "supervisor",
+            },
+        },
+    )
 
     # Parse the routing decision
     try:

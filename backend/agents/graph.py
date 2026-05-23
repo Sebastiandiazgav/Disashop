@@ -5,6 +5,7 @@ Defines the agent graph with supervisor routing and specialized agents.
 
 from typing import AsyncGenerator
 import asyncio
+import uuid
 from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, END
 
@@ -21,7 +22,7 @@ _session_last_agent: dict = {}
 # Short messages that indicate continuation (not a new topic)
 CONTINUATION_PATTERNS = {
     "si", "sí", "ok", "vale", "claro", "perfecto", "adelante", "procede",
-    "no", "cancelar", "gracias", "genial", "listo", "hecho", "confirmo",
+    "gracias", "genial", "listo", "hecho", "confirmo",
     "yes", "no thanks", "sure", "done",
 }
 
@@ -29,6 +30,12 @@ CONTINUATION_PATTERNS = {
 def is_continuation_message(message: str) -> bool:
     """Detect if a message is a simple continuation/confirmation."""
     cleaned = message.strip().lower().rstrip(".,!?")
+    if cleaned in {"no", "cancelar", "stop", "parar"}:
+        return False
+
+    if any(token in cleaned for token in ["energ", "kwh", "tarifa", "paquete", "amazon", "gls", "recarga", "pin", "netflix"]):
+        return False
+
     # Short messages (< 50 chars) that match patterns or are just data
     if len(cleaned) < 50:
         # Explicit confirmations
@@ -121,6 +128,7 @@ async def run_agent_graph(
     """
     compiled_graph = get_compiled_graph()
     memory_store = get_memory_store()
+    trace_id = str(uuid.uuid4())
 
     # Get conversation history for this session
     history = memory_store.get_history(session_id)
@@ -137,7 +145,7 @@ async def run_agent_graph(
         if last_agent in agent_nodes:
             state = AgentState(
                 messages=messages, current_agent=last_agent, intent="continuación",
-                session_id=session_id, workflow_events=[], tools_called=[],
+                session_id=session_id, trace_id=trace_id, workflow_events=[], tools_called=[],
                 final_response=None, confidence=1.0,
             )
             result = await agent_nodes[last_agent](state)
@@ -148,6 +156,8 @@ async def run_agent_graph(
                 "agent_used": last_agent,
                 "tools_called": result.get("tools_called", []),
                 "workflow_steps": result.get("workflow_events", []),
+                "intent": "continuación",
+                "trace_id": trace_id,
                 "confidence": 1.0,
             }
 
@@ -157,6 +167,7 @@ async def run_agent_graph(
         "current_agent": "",
         "intent": "",
         "session_id": session_id,
+        "trace_id": trace_id,
         "workflow_events": [],
         "tools_called": [],
         "final_response": None,
@@ -177,6 +188,8 @@ async def run_agent_graph(
         "agent_used": agent_used,
         "tools_called": result.get("tools_called", []),
         "workflow_steps": result.get("workflow_events", []),
+        "intent": result.get("intent", ""),
+        "trace_id": trace_id,
         "confidence": result.get("confidence", 0.0),
     }
 
@@ -191,6 +204,7 @@ async def run_agent_graph_streaming(
     """
     compiled_graph = get_compiled_graph()
     memory_store = get_memory_store()
+    trace_id = str(uuid.uuid4())
 
     history = memory_store.get_history(session_id)
     memory_store.add_user_message(session_id, message)
@@ -205,7 +219,7 @@ async def run_agent_graph_streaming(
         if last_agent in agent_nodes:
             state = AgentState(
                 messages=messages, current_agent=last_agent, intent="continuación",
-                session_id=session_id, workflow_events=[], tools_called=[],
+                session_id=session_id, trace_id=trace_id, workflow_events=[], tools_called=[],
                 final_response=None, confidence=1.0,
             )
             result = await agent_nodes[last_agent](state)
@@ -228,6 +242,8 @@ async def run_agent_graph_streaming(
                     "agent_used": last_agent,
                     "tools_called": result.get("tools_called", []),
                     "tool_results": tool_results,
+                    "intent": "continuación",
+                    "trace_id": trace_id,
                     "confidence": 1.0,
                 },
             }
@@ -239,6 +255,7 @@ async def run_agent_graph_streaming(
         "current_agent": "",
         "intent": "",
         "session_id": session_id,
+        "trace_id": trace_id,
         "workflow_events": [],
         "tools_called": [],
         "final_response": None,
@@ -298,6 +315,8 @@ async def run_agent_graph_streaming(
                 "agent_used": final_state.get("current_agent", ""),
                 "tools_called": final_state.get("tools_called", []),
                 "tool_results": tool_results,
+                "intent": final_state.get("intent", ""),
+                "trace_id": trace_id,
                 "confidence": final_state.get("confidence", 0.0),
             },
         }

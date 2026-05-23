@@ -98,7 +98,7 @@ test.describe('DisaAgent Smart POS - E2E', () => {
     await page.waitForLoadState('networkidle')
 
     await expect(page.getByText('Últimas Transacciones')).toBeVisible()
-    await expect(page.getByText('Recarga +593 Ecuador')).toBeVisible()
+    await expect(page.getByText(/Las transacciones aparecerán aquí/)).toBeVisible()
     await expect(page.getByText('Beneficio acumulado')).toBeVisible()
   })
 })

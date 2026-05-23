@@ -1,5 +1,5 @@
 # ============================================
-# DisaAgent Frontend - Dockerfile for Render
+# DisaAgent Frontend - Dockerfile
 # Next.js Smart POS UI
 # ============================================
 
@@ -13,9 +13,18 @@ RUN npm ci --legacy-peer-deps
 
 # Build
 FROM deps AS build
+ARG NEXT_PUBLIC_API_URL=http://localhost:8000
+ARG NEXT_PUBLIC_SSE_URL=http://localhost:8000/api/stream
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_SSE_URL=$NEXT_PUBLIC_SSE_URL
+
 COPY frontend/ .
 RUN mkdir -p public
+
+# Remove output: 'standalone' for standard build
+RUN sed -i "s/output: 'standalone',//" next.config.js || true
+
 RUN npm run build
 
 # Production
@@ -31,4 +40,4 @@ COPY --from=build /app/next.config.js ./next.config.js
 
 EXPOSE 3000
 
-CMD ["npx", "next", "start", "-p", "${PORT:-3000}"]
+CMD ["npx", "next", "start", "-p", "3000"]

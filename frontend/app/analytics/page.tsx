@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
-import { Download, RefreshCw, Brain, TrendingUp, Shield, Zap, Package, Phone } from 'lucide-react'
+import { Download, RefreshCw, Brain, TrendingUp, Shield, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
@@ -14,14 +14,29 @@ interface AnalyticsData {
   by_type: Array<{ type: string; count: number; commission: number }>
   agent_usage: Array<{ agent: string; calls: number }>
   guardrail_blocks: number
+  mcp_calls: number
+  fallback_calls: number
   daily_trend: Array<{ day: string; commission: number; transactions: number }>
   top_tools: Array<{ tool_name: string; uses: number }>
 }
 
+interface MCPSummaryData {
+  total_calls: number
+  ok_calls: number
+  error_calls: number
+  denied_calls: number
+  throttled_calls: number
+  latency_p50_ms: number
+  latency_p95_ms: number
+  by_transport: Array<{ transport: string; calls: number }>
+  by_client: Array<{ client_id: string; calls: number }>
+}
+
 export default function AnalyticsPage() {
   const [data, setData] = useState<AnalyticsData | null>(null)
+  const [mcpData, setMcpData] = useState<MCPSummaryData | null>(null)
   const [insights, setInsights] = useState<string>('')
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(false)
   const [generatingInsights, setGeneratingInsights] = useState(false)
   const [days, setDays] = useState(7)
   const reportRef = useRef<HTMLDivElement>(null)
@@ -29,9 +44,13 @@ export default function AnalyticsPage() {
   const fetchData = async () => {
     setLoading(true)
     try {
-      const r = await fetch(`${API_URL}/api/analytics/summary?days=${days}`)
-      const json = await r.json()
-      setData(json)
+      const [summaryRes, mcpRes] = await Promise.all([
+        fetch(`${API_URL}/api/analytics/summary?days=${days}`),
+        fetch(`${API_URL}/api/analytics/mcp/summary?days=${days}`),
+      ])
+      const [summaryJson, mcpJson] = await Promise.all([summaryRes.json(), mcpRes.json()])
+      setData(summaryJson)
+      setMcpData(mcpJson)
     } catch (e) {
       console.error('Failed to fetch analytics:', e)
     }
@@ -107,11 +126,65 @@ export default function AnalyticsPage() {
         </div>
 
         {/* KPI Cards */}
-        <div className="grid grid-cols-4 gap-4">
+        <div className="grid grid-cols-3 md:grid-cols-6 gap-4">
           <KPICard icon={<TrendingUp size={20} />} label="Comisiones" value={`€${data?.total_commission?.toFixed(2) || '0.00'}`} color="text-disa-accent" />
           <KPICard icon={<Zap size={20} />} label="Transacciones" value={String(data?.total_transactions || 0)} color="text-blue-400" />
           <KPICard icon={<Shield size={20} />} label="Ataques bloqueados" value={String(data?.guardrail_blocks || 0)} color="text-red-400" />
+          <KPICard icon={<Brain size={20} />} label="Tools vía MCP" value={String(data?.mcp_calls || 0)} color="text-emerald-400" />
+          <KPICard icon={<RefreshCw size={20} />} label="Fallback directo" value={String(data?.fallback_calls || 0)} color="text-amber-400" />
           <KPICard icon={<Brain size={20} />} label="Agentes activos" value="3" color="text-purple-400" />
+        </div>
+
+        {loading && (
+          <div className="text-xs text-slate-500">Cargando analytics...</div>
+        )}
+
+        {/* MCP Ops Cards */}
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+          <KPICard icon={<Brain size={20} />} label="MCP llamadas" value={String(mcpData?.total_calls || 0)} color="text-cyan-400" />
+          <KPICard icon={<Shield size={20} />} label="MCP OK" value={String(mcpData?.ok_calls || 0)} color="text-emerald-400" />
+          <KPICard icon={<Shield size={20} />} label="MCP Error" value={String(mcpData?.error_calls || 0)} color="text-red-400" />
+          <KPICard icon={<Shield size={20} />} label="MCP Denied" value={String(mcpData?.denied_calls || 0)} color="text-orange-400" />
+          <KPICard icon={<RefreshCw size={20} />} label="MCP Throttled" value={String(mcpData?.throttled_calls || 0)} color="text-amber-400" />
+        </div>
+
+        {/* MCP Breakdown */}
+        <div className="grid grid-cols-2 gap-4">
+          <div className="bg-slate-900/50 border border-slate-700 rounded-xl p-4">
+            <h3 className="text-sm font-medium mb-3">📡 MCP por transporte</h3>
+            <ResponsiveContainer width="100%" height={180}>
+              <BarChart data={mcpData?.by_transport || []}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#334155" />
+                <XAxis dataKey="transport" tick={{ fill: '#94a3b8', fontSize: 10 }} />
+                <YAxis tick={{ fill: '#94a3b8', fontSize: 10 }} />
+                <Tooltip contentStyle={{ background: '#1e293b', border: '1px solid #334155' }} />
+                <Bar dataKey="calls" fill="#06B6D4" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div className="bg-slate-900/50 border border-slate-700 rounded-xl p-4">
+            <h3 className="text-sm font-medium mb-3">🏢 Top clientes MCP</h3>
+            <div className="space-y-2">
+              {(mcpData?.by_client || []).slice(0, 8).map((client, i) => (
+                <div key={client.client_id} className="flex items-center justify-between">
+                  <span className="text-xs text-slate-300 truncate max-w-[70%]">{client.client_id}</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-24 h-2 bg-slate-700 rounded-full overflow-hidden">
+                      <div className="h-full rounded-full" style={{ width: `${Math.min(100, (client.calls / Math.max(...(mcpData?.by_client || []).map(c => c.calls), 1)) * 100)}%`, background: COLORS[i % COLORS.length] }} />
+                    </div>
+                    <span className="text-xs text-slate-500 w-7 text-right">{client.calls}</span>
+                  </div>
+                </div>
+              ))}
+              {(!mcpData?.by_client || mcpData.by_client.length === 0) && (
+                <p className="text-xs text-slate-500">Sin tráfico MCP externo todavía.</p>
+              )}
+            </div>
+            <div className="mt-3 text-[11px] text-slate-500">
+              Latencia MCP: p50 {mcpData?.latency_p50_ms || 0} ms | p95 {mcpData?.latency_p95_ms || 0} ms
+            </div>
+          </div>
         </div>
 
         {/* Charts Row */}
@@ -151,7 +224,7 @@ export default function AnalyticsPage() {
             <h3 className="text-sm font-medium mb-3">🤖 Uso por agente</h3>
             <ResponsiveContainer width="100%" height={180}>
               <PieChart>
-                <Pie data={data?.agent_usage || []} dataKey="calls" nameKey="agent" cx="50%" cy="50%" outerRadius={70} label={({ agent, calls }) => `${agent} (${calls})`}>
+                <Pie data={data?.agent_usage || []} dataKey="calls" nameKey="agent" cx="50%" cy="50%" outerRadius={70} label={({ name, value }: any) => `${name} (${value})`}>
                   {(data?.agent_usage || []).map((_, i) => (
                     <Cell key={i} fill={COLORS[i % COLORS.length]} />
                   ))}

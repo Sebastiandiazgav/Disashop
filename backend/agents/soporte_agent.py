@@ -3,12 +3,16 @@ DisaAgent - Soporte Agent
 Specialized agent for support, recharges, catalog queries, and RAG-based knowledge retrieval.
 """
 
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
+from langchain_core.messages import SystemMessage, AIMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_aws import ChatBedrock
 from typing import Optional
 from config import get_settings
 from agents.state import AgentState
+from agents.token_utils import compact_messages, compact_tool_result_for_llm
+from mcp_servers.client import get_mcp_client
+from guardrails.input_validator import get_transaction_validator
+from database.reference_data import get_reference_dataset
 
 # ============================================
 # TOOLS - Support & Catalog Vertical
@@ -33,14 +37,31 @@ def procesar_recarga(
     Returns:
         Confirmación de recarga procesada
     """
-    # Simulación de operadores por país
-    operadores = {
+    validator = get_transaction_validator()
+    is_amount_valid, amount_error = validator.validate_recharge_amount(monto)
+    if not is_amount_valid:
+        return {
+            "estado": "datos_invalidos",
+            "error": amount_error,
+            "mensaje": "Verifica el monto e inténtalo de nuevo.",
+        }
+
+    is_phone_valid, phone_error = validator.validate_phone_number(numero_telefono)
+    if not is_phone_valid:
+        return {
+            "estado": "datos_invalidos",
+            "error": phone_error,
+            "mensaje": "El número debe tener formato internacional o nacional válido.",
+        }
+
+    operadores_default = {
         "españa": ["Movistar", "Vodafone", "Orange", "Yoigo"],
         "ecuador": ["Claro", "Movistar", "CNT"],
         "peru": ["Claro", "Movistar", "Entel", "Bitel"],
         "colombia": ["Claro", "Movistar", "Tigo"],
         "rep_dominicana": ["Claro", "Altice", "Viva"],
     }
+    operadores = get_reference_dataset("soporte_operadores_por_pais", operadores_default)
 
     pais_lower = pais.lower().replace("república ", "rep_")
     operador_detectado = operador or (operadores.get(pais_lower, ["Operador"])[0])
@@ -85,14 +106,14 @@ def activar_pin_digital(
     import random
     import string
 
-    # Catálogo simulado
-    catalogo = {
+    catalogo_default = {
         "netflix": {"productos": ["Estándar 1 mes", "Premium 1 mes"], "comision": 1.50},
         "playstation": {"productos": ["PS Plus 1 mes", "Tarjeta 25€", "Tarjeta 50€"], "comision": 2.00},
         "spotify": {"productos": ["Premium 1 mes", "Familiar 1 mes"], "comision": 1.00},
         "xbox": {"productos": ["Game Pass 1 mes", "Tarjeta 25€"], "comision": 1.50},
         "steam": {"productos": ["Tarjeta 20€", "Tarjeta 50€"], "comision": 2.50},
     }
+    catalogo = get_reference_dataset("soporte_catalogo_pines", catalogo_default)
 
     info = catalogo.get(plataforma.lower(), {"productos": [producto], "comision": 1.00})
 
@@ -150,9 +171,10 @@ def buscar_en_manuales(pregunta: str) -> dict:
                 "relevancia": 0.3,
             }
 
-        # Format results from Pinecone
+        # Format results from Pinecone with bounded payload for token efficiency
         best_doc, best_score = results[0]
-        all_content = "\n\n---\n\n".join([doc.page_content for doc, score in results])
+        snippets = [doc.page_content[:800] for doc, score in results]
+        all_content = "\n\n---\n\n".join(snippets)[:1800]
 
         return {
             "encontrado": True,
@@ -195,7 +217,7 @@ def consultar_catalogo_productos(categoria: Optional[str] = None) -> dict:
     Returns:
         Catálogo de productos disponibles con precios y comisiones
     """
-    catalogo = {
+    catalogo_default = {
         "recargas": {
             "productos": [
                 {"nombre": "Recarga Nacional", "rango": "5€ - 50€", "comision": "5%"},
@@ -222,6 +244,7 @@ def consultar_catalogo_productos(categoria: Optional[str] = None) -> dict:
             ],
         },
     }
+    catalogo = get_reference_dataset("soporte_catalogo_productos", catalogo_default)
 
     if categoria and categoria.lower() in catalogo:
         return {"categoria": categoria, **catalogo[categoria.lower()]}
@@ -257,7 +280,7 @@ def get_soporte_llm():
         credentials_profile_name=None,
         model_kwargs={
             "temperature": 0.3,
-            "max_tokens": 1024,
+            "max_tokens": settings.agent_max_tokens,
         },
     )
 
@@ -268,6 +291,7 @@ async def soporte_node(state: AgentState) -> AgentState:
     Uses full conversation history for context.
     """
     llm = get_soporte_llm()
+    settings = get_settings()
     llm_with_tools = llm.bind_tools(SOPORTE_TOOLS)
 
     workflow_events = state.get("workflow_events", [])
@@ -278,16 +302,38 @@ async def soporte_node(state: AgentState) -> AgentState:
         "data": {"agent": "soporte", "status": "processing"},
     })
 
-    # Build messages with FULL conversation history
-    messages = [SystemMessage(content=get_soporte_prompt() + "\n\nIMPORTANTE: NO uses etiquetas <think>. Responde directamente.\nOBLIGATORIO: Cuando el usuario pida una recarga, DEBES usar la herramienta procesar_recarga. Cuando pida un PIN, DEBES usar activar_pin_digital. Cuando pregunte un procedimiento, DEBES usar buscar_en_manuales. NUNCA simules el resultado de una herramienta sin ejecutarla.\nFORMATO: NO uses markdown con ### ni tablas |---|. Usa texto plano con emojis, guiones (-) y negritas (**texto**) solamente.")]
-    for msg in state["messages"]:
-        messages.append(msg)
+    system_rules = (
+        "IMPORTANTE: No uses etiquetas <think>. Responde directo. "
+        "Para recargas usa procesar_recarga; para PIN usa activar_pin_digital; "
+        "para procedimientos usa buscar_en_manuales; no simules resultados."
+    )
+    messages = [SystemMessage(content=get_soporte_prompt() + "\n\n" + system_rules)]
+    messages.extend(
+        compact_messages(
+            state["messages"],
+            max_messages=settings.agent_context_max_messages,
+            max_chars_per_message=settings.agent_context_max_chars,
+        )
+    )
 
-    response = await llm_with_tools.ainvoke(messages)
+    response = await llm_with_tools.ainvoke(
+        messages,
+        config={
+            "tags": ["disaagent", "agent", "soporte"],
+            "metadata": {
+                "trace_id": state.get("trace_id", ""),
+                "session_id": state.get("session_id", ""),
+                "node": "soporte",
+                "intent": state.get("intent", ""),
+            },
+        },
+    )
 
     # Check if tools were called
     if response.tool_calls:
         tool_results = []
+        tool_map = {t.name: t for t in SOPORTE_TOOLS}
+        mcp_client = get_mcp_client()
         for tool_call in response.tool_calls:
             tool_name = tool_call["name"]
             tool_args = tool_call["args"]
@@ -297,27 +343,61 @@ async def soporte_node(state: AgentState) -> AgentState:
                 "data": {"tool": tool_name, "args": tool_args},
             })
 
-            tool_map = {t.name: t for t in SOPORTE_TOOLS}
-            if tool_name in tool_map:
-                result = tool_map[tool_name].invoke(tool_args)
-                tool_results.append({"tool": tool_name, "result": result})
+            mcp_result = await mcp_client.call_tool(tool_name, tool_args)
+            if not mcp_result.get("is_error", False):
+                result = mcp_result.get("content", {})
+                tool_results.append({"tool": tool_name, "result": result, "tool_call_id": tool_call.get("id", "")})
                 tools_called.append(tool_name)
 
                 workflow_events.append({
                     "type": "tool_result",
-                    "data": {"tool": tool_name, "result": result},
+                    "data": {
+                        "tool": tool_name,
+                        "result": result,
+                        "transport": "mcp",
+                        "server": mcp_result.get("server", ""),
+                    },
+                })
+            elif tool_name in tool_map:
+                result = tool_map[tool_name].invoke(tool_args)
+                tool_results.append({"tool": tool_name, "result": result, "tool_call_id": tool_call.get("id", "")})
+                tools_called.append(tool_name)
+
+                workflow_events.append({
+                    "type": "tool_result",
+                    "data": {
+                        "tool": tool_name,
+                        "result": result,
+                        "transport": "fallback_direct",
+                        "mcp_error": mcp_result.get("content", mcp_result.get("error", "")),
+                    },
                 })
 
         # Second LLM call with tool results
         messages.append(response)
         for i, tr in enumerate(tool_results):
-            tool_call_id = response.tool_calls[i]["id"] if i < len(response.tool_calls) else response.tool_calls[0]["id"]
+            tool_call_id = tr.get("tool_call_id") or (response.tool_calls[i]["id"] if i < len(response.tool_calls) else response.tool_calls[0]["id"])
             messages.append(ToolMessage(
-                content=str(tr["result"]),
+                content=compact_tool_result_for_llm(
+                    tr["result"],
+                    max_chars=settings.agent_tool_result_max_chars,
+                ),
                 tool_call_id=tool_call_id,
             ))
 
-        final_response = await llm.ainvoke(messages)
+        final_response = await llm.ainvoke(
+            messages,
+            config={
+                "tags": ["disaagent", "agent", "soporte", "tool-response"],
+                "metadata": {
+                    "trace_id": state.get("trace_id", ""),
+                    "session_id": state.get("session_id", ""),
+                    "node": "soporte",
+                    "intent": state.get("intent", ""),
+                    "tools_called": tools_called,
+                },
+            },
+        )
         response_text = final_response.content
     else:
         response_text = response.content
